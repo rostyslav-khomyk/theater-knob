@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+idf_build_set_property(MINIMAL_BUILD ON)
+project(knob_standby)
+if(NOT IDF_TARGET STREQUAL "esp32")
+    message(FATAL_ERROR "Standby is only for the secondary ESP32-U4WDH")
+endif()

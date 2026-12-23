@@ -1,0 +1,695 @@
+esphome:
+  name: theater-knob
+  friendly_name: Theater Knob
+  includes:
+    - src/atlas.h
+    - src/strings_ui.h
+    - src/dial.h
+    - src/face.h
+    - src/adapter.h
+  on_boot:
+    - priority: 1300
+      then:
+        - lambda: lounge::recordBoot();
+    - priority: 900
+      then:
+        - lambda: lounge::releasePads();
+    - priority: -100
+      then:
+        - lambda: |-
+            lounge::boot();
+            id(last_boot).publish_state(lounge::lastBoot);
+            lounge::dial.restore(id(dial_preferences), id(dial_tuning));
+preferences:
+  flash_write_interval: 2s
+globals:
+  - id: dial_preferences
+    type: uint8_t
+    restore_value: yes
+    initial_value: '16'
+  - id: dial_tuning
+    type: uint8_t
+    restore_value: yes
+    initial_value: '9'
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_PM_LIGHT_SLEEP_CALLBACKS: "y"
+power_management:
+  - platform: esp32_power_management
+    enable_light_sleep: true
+deep_sleep:
+  id: standby
+  esp32_ext1_wakeup:
+    pins:
+      - {number: 7, allow_other_uses: true}
+      - {number: 8, allow_other_uses: true}
+      - {number: 9, allow_other_uses: true}
+    mode: ANY_LOW
+psram:
+  mode: octal
+  speed: 80MHz
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+wifi:
+  power_save_mode: LIGHT
+  fast_connect:
+    storage: rtc
+  lease_cache:
+    storage: rtc
+  ap:
+    ssid: Theater Knob Setup
+    password: !secret setup_password
+    ap_timeout: 15s
+captive_portal:
+api:
+  homeassistant_services: true
+  encryption:
+    key: !secret api_key
+ota:
+  - platform: esphome
+    password: !secret ota_password
+    on_begin:
+      - lambda: lounge::dial.updating = true;
+    on_abort:
+      - lambda: lounge::dial.updating = false;
+    on_error:
+      - lambda: lounge::dial.updating = false;
+spi:
+  type: quad
+  clk_pin: 13
+  data_pins: [15,16,17,18]
+i2c:
+  sda: 11
+  scl: 12
+switch:
+  - platform: gpio
+    pin: 47
+    internal: true
+    id: backlight
+    restore_mode: ALWAYS_ON
+time:
+  - platform: homeassistant
+    id: wall_clock
+    timezone: Europe/Amsterdam
+
+sensor:
+  - platform: template
+    name: Sonos ready
+    id: sonos_ready
+    entity_category: diagnostic
+    unit_of_measurement: ms
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: Battery voltage
+    id: cell
+    entity_category: diagnostic
+    device_class: voltage
+    state_class: measurement
+    unit_of_measurement: V
+    accuracy_decimals: 2
+    update_interval: never
+  - platform: adc
+    pin: GPIO1
+    id: supply
+    name: Supply voltage
+    entity_category: diagnostic
+    attenuation: 12db
+    samples: 16
+    update_interval: 3s
+    filters:
+      - multiply: 2.0
+      - median:
+          window_size: 5
+          send_every: 1
+          send_first_at: 1
+    on_value:
+      - lambda: |-
+          lounge::dial.sample(x);
+          const bool valid = lounge::dial.battery >= 0;
+          if (valid || !id(cell).has_state() || std::isfinite(id(cell).state))
+            id(cell).publish_state(valid ? x : NAN);
+
+interval:
+  - interval: 50ms
+    then:
+      - lambda: |-
+          id(dial_preferences) = lounge::dial.preferences();
+          id(dial_tuning) = lounge::dial.tuning();
+          auto t = id(wall_clock).now();
+          lounge::dial.connection(api::global_api_server->is_connected(true));
+          if (!id(sonos_ready).has_state() && lounge::dial.freshVolume())
+            id(sonos_ready).publish_state(millis());
+          lounge::dial.tick(millis(), t.is_valid() ? t.hour : -1, t.minute);
+          lounge::power(id(glass), id(backlight), id(standby), id(power_stage));
+
+# Independent momentary contacts, not a quadrature encoder.
+binary_sensor:
+  - platform: gpio
+    pin: {number: 8, inverted: true, allow_other_uses: true}
+    id: detent_0
+    internal: true
+    filters:
+      - delayed_on_off: 4ms
+    on_press:
+      - lambda: lounge::dial.turn(1, millis());
+  - platform: gpio
+    pin: {number: 7, inverted: true, allow_other_uses: true}
+    id: detent_1
+    internal: true
+    filters:
+      - delayed_on_off: 4ms
+    on_press:
+      - lambda: lounge::dial.turn(-1, millis());
+text_sensor:
+  - platform: template
+    name: Power stage
+    id: power_stage
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    name: Last wake
+    id: last_boot
+    entity_category: diagnostic
+    update_interval: never
+  - platform: homeassistant
+    id: ha_receiver
+    entity_id: media_player.home_theater_modes
+    on_value:
+      - lambda: lounge::dial.set(lounge::RECEIVER, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_intent
+    entity_id: input_select.hdmi_matrix_route_state
+    on_value:
+      - lambda: lounge::dial.set(lounge::INTENT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_tv
+    entity_id: switch.philips_tv_power
+    on_value:
+      - lambda: lounge::dial.set(lounge::TV, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_screen
+    entity_id: switch.projector_mode
+    on_value:
+      - lambda: lounge::dial.set(lounge::SCREEN, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_tv_input
+    entity_id: sensor.feintech_vms02201_tv_source
+    on_value:
+      - lambda: lounge::dial.set(lounge::TV_INPUT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_pj_input
+    entity_id: sensor.feintech_vms02201_projector_source
+    on_value:
+      - lambda: lounge::dial.set(lounge::PJ_INPUT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_routing
+    entity_id: script.home_theater_set_matrix_route
+    on_value:
+      - lambda: lounge::dial.set(lounge::ROUTING, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_presenting
+    entity_id: script.home_theater_set_presentation
+    on_value:
+      - lambda: lounge::dial.set(lounge::PRESENTING, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_shutting
+    entity_id: script.home_theater_shutdown
+    on_value:
+      - lambda: lounge::dial.set(lounge::SHUTTING, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_apple
+    entity_id: media_player.living_room_apple_tv
+    on_value:
+      - lambda: lounge::dial.set(lounge::APPLE, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_ps5
+    entity_id: switch.ps5_power
+    on_value:
+      - lambda: lounge::dial.set(lounge::PS5, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_epson
+    entity_id: media_player.epson4k
+    on_value:
+      - lambda: lounge::dial.set(lounge::EPSON, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_color_mode
+    entity_id: media_player.epson4k
+    attribute: color_mode
+    on_value:
+      - lambda: lounge::dial.set(lounge::COLOR_MODE, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_sonos
+    entity_id: media_player.sonos
+    on_value:
+      - lambda: lounge::dial.set(lounge::SONOS, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_level
+    entity_id: media_player.sonos
+    attribute: volume_level
+    on_value:
+      - lambda: lounge::dial.set(lounge::LEVEL, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_muted
+    entity_id: media_player.sonos
+    attribute: is_volume_muted
+    on_value:
+      - lambda: lounge::dial.set(lounge::MUTED, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_night
+    entity_id: switch.sonos_sonos_night_sound
+    on_value:
+      - lambda: lounge::dial.set(lounge::NIGHT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_voice
+    entity_id: switch.sonos_sonos_speech_enhancement
+    on_value:
+      - lambda: lounge::dial.set(lounge::VOICE, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_light
+    entity_id: light.living_room_ceiling_light_2
+    on_value:
+      - lambda: lounge::dial.set(lounge::LIGHT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_kitchen
+    entity_id: switch.kitchen_light
+    on_value:
+      - lambda: lounge::dial.set(lounge::KITCHEN, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_kitchen_top
+    entity_id: switch.kitchen_ceiling_light
+    on_value:
+      - lambda: lounge::dial.set(lounge::KITCHEN_TOP, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_showcase
+    entity_id: switch.dolls_showcase
+    on_value:
+      - lambda: lounge::dial.set(lounge::SHOWCASE, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_wall_lu
+    entity_id: light.wall_light_left_up
+    on_value:
+      - lambda: lounge::dial.set(lounge::WALL_LU, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_wall_ld
+    entity_id: light.wall_light_left_down
+    on_value:
+      - lambda: lounge::dial.set(lounge::WALL_LD, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_wall_ru
+    entity_id: light.wall_light_right_up
+    on_value:
+      - lambda: lounge::dial.set(lounge::WALL_RU, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_wall_rd
+    entity_id: light.wall_light_right_down
+    on_value:
+      - lambda: lounge::dial.set(lounge::WALL_RD, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_wall_lu_pct
+    entity_id: light.wall_light_left_up
+    attribute: brightness
+    on_value:
+      - lambda: lounge::dial.set(lounge::WALL_LU_PCT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_wall_ld_pct
+    entity_id: light.wall_light_left_down
+    attribute: brightness
+    on_value:
+      - lambda: lounge::dial.set(lounge::WALL_LD_PCT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_wall_ru_pct
+    entity_id: light.wall_light_right_up
+    attribute: brightness
+    on_value:
+      - lambda: lounge::dial.set(lounge::WALL_RU_PCT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_wall_rd_pct
+    entity_id: light.wall_light_right_down
+    attribute: brightness
+    on_value:
+      - lambda: lounge::dial.set(lounge::WALL_RD_PCT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_apple_title
+    entity_id: media_player.living_room_apple_tv
+    attribute: media_title
+    on_value:
+      - lambda: lounge::dial.set(lounge::APPLE_TITLE, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_apple_artist
+    entity_id: media_player.living_room_apple_tv
+    attribute: media_artist
+    on_value:
+      - lambda: lounge::dial.set(lounge::APPLE_ARTIST, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_apple_album
+    entity_id: media_player.living_room_apple_tv
+    attribute: media_album_name
+    on_value:
+      - lambda: lounge::dial.set(lounge::APPLE_ALBUM, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_apple_info
+    entity_id: media_player.living_room_apple_tv
+    attribute: app_name
+    on_value:
+      - lambda: lounge::dial.set(lounge::APPLE_INFO, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_apple_features
+    entity_id: media_player.living_room_apple_tv
+    attribute: supported_features
+    on_value:
+      - lambda: lounge::dial.set(lounge::APPLE_FEATURES, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_apple_shuffle
+    entity_id: media_player.living_room_apple_tv
+    attribute: shuffle
+    on_value:
+      - lambda: lounge::dial.set(lounge::APPLE_SHUFFLE, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_apple_repeat
+    entity_id: media_player.living_room_apple_tv
+    attribute: repeat
+    on_value:
+      - lambda: lounge::dial.set(lounge::APPLE_REPEAT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_sonos_title
+    entity_id: media_player.sonos
+    attribute: media_title
+    on_value:
+      - lambda: lounge::dial.set(lounge::SONOS_TITLE, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_sonos_artist
+    entity_id: media_player.sonos
+    attribute: media_artist
+    on_value:
+      - lambda: lounge::dial.set(lounge::SONOS_ARTIST, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_sonos_album
+    entity_id: media_player.sonos
+    attribute: media_album_name
+    on_value:
+      - lambda: lounge::dial.set(lounge::SONOS_ALBUM, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_sonos_info
+    entity_id: media_player.sonos
+    attribute: source
+    on_value:
+      - lambda: lounge::dial.set(lounge::SONOS_INFO, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_sonos_features
+    entity_id: media_player.sonos
+    attribute: supported_features
+    on_value:
+      - lambda: lounge::dial.set(lounge::SONOS_FEATURES, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_sonos_shuffle
+    entity_id: media_player.sonos
+    attribute: shuffle
+    on_value:
+      - lambda: lounge::dial.set(lounge::SONOS_SHUFFLE, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_sonos_repeat
+    entity_id: media_player.sonos
+    attribute: repeat
+    on_value:
+      - lambda: lounge::dial.set(lounge::SONOS_REPEAT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_motor
+    entity_id: fan.living_room_ceiling_fan
+    on_value:
+      - lambda: lounge::dial.set(lounge::MOTOR, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_speed
+    entity_id: fan.living_room_ceiling_fan
+    attribute: percentage
+    on_value:
+      - lambda: lounge::dial.set(lounge::SPEED, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_temperature
+    entity_id: climate.living_room
+    attribute: current_temperature
+    on_value:
+      - lambda: lounge::dial.set(lounge::TEMPERATURE, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_fan_busy
+    entity_id: script.living_room_fan_set_percentage
+    on_value:
+      - lambda: lounge::dial.set(lounge::FAN_BUSY, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_left
+    entity_id: light.hue_color_floor_1
+    on_value:
+      - lambda: lounge::dial.set(lounge::LEFT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_right
+    entity_id: light.hue_color_floor_1_2
+    on_value:
+      - lambda: lounge::dial.set(lounge::RIGHT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_block
+    entity_id: light.hue_color_candle_1
+    on_value:
+      - lambda: lounge::dial.set(lounge::BLOCK, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_snail
+    entity_id: light.hue_color_candle_1_2
+    on_value:
+      - lambda: lounge::dial.set(lounge::SNAIL, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_left_pct
+    entity_id: light.hue_color_floor_1
+    attribute: brightness
+    on_value:
+      - lambda: lounge::dial.set(lounge::LEFT_PCT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_right_pct
+    entity_id: light.hue_color_floor_1_2
+    attribute: brightness
+    on_value:
+      - lambda: lounge::dial.set(lounge::RIGHT_PCT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_block_pct
+    entity_id: light.hue_color_candle_1
+    attribute: brightness
+    on_value:
+      - lambda: lounge::dial.set(lounge::BLOCK_PCT, std::string(x.c_str()));
+  - platform: homeassistant
+    id: ha_snail_pct
+    entity_id: light.hue_color_candle_1_2
+    attribute: brightness
+    on_value:
+      - lambda: lounge::dial.set(lounge::SNAIL_PCT, std::string(x.c_str()));
+
+touchscreen:
+  - platform: cst816
+    interrupt_pin: {number: 9, allow_other_uses: true}
+    reset_pin: 10
+    on_touch:
+      - lambda: lounge::dial.down(touch.x, touch.y, millis());
+    on_update:
+      - lambda: |-
+          if (!touches.empty()) lounge::dial.motion(touches.front().x, touches.front().y);
+    on_release:
+      - lambda: lounge::dial.release(millis());
+
+display:
+  - platform: mipi_spi
+    id: glass
+    model: CUSTOM
+    bus_mode: quad
+    dimensions: 360x360
+    cs_pin: 14
+    reset_pin: 21
+    color_order: rgb
+    invert_colors: true
+    data_rate: 40MHz
+    update_interval: 45ms
+    auto_clear_enabled: false
+    init_sequence:
+      - [0xF0, 0x28]
+      - [0xF2, 0x28]
+      - [0x73, 0xF0]
+      - [0x7C, 0xD1]
+      - [0x83, 0xE0]
+      - [0x84, 0x61]
+      - [0xF2, 0x82]
+      - [0xF0, 0x00]
+      - [0xF0, 0x01]
+      - [0xF1, 0x01]
+      - [0xB0, 0x56]
+      - [0xB1, 0x4D]
+      - [0xB2, 0x24]
+      - [0xB4, 0x87]
+      - [0xB5, 0x44]
+      - [0xB6, 0x8B]
+      - [0xB7, 0x40]
+      - [0xB8, 0x86]
+      - [0xBA, 0x00]
+      - [0xBB, 0x08]
+      - [0xBC, 0x08]
+      - [0xBD, 0x00]
+      - [0xC0, 0x80]
+      - [0xC1, 0x10]
+      - [0xC2, 0x37]
+      - [0xC3, 0x80]
+      - [0xC4, 0x10]
+      - [0xC5, 0x37]
+      - [0xC6, 0xA9]
+      - [0xC7, 0x41]
+      - [0xC8, 0x01]
+      - [0xC9, 0xA9]
+      - [0xCA, 0x41]
+      - [0xCB, 0x01]
+      - [0xD0, 0x91]
+      - [0xD1, 0x68]
+      - [0xD2, 0x68]
+      - [0xF5, 0x00, 0xA5]
+      - [0xDD, 0x4F]
+      - [0xDE, 0x4F]
+      - [0xF1, 0x10]
+      - [0xF0, 0x00]
+      - [0xF0, 0x02]
+      - [0xE0, 0xF0, 0x0A, 0x10, 0x09, 0x09, 0x36, 0x35, 0x33, 0x4A, 0x29, 0x15, 0x15, 0x2E, 0x34]
+      - [0xE1, 0xF0, 0x0A, 0x0F, 0x08, 0x08, 0x05, 0x34, 0x33, 0x4A, 0x39, 0x15, 0x15, 0x2D, 0x33]
+      - [0xF0, 0x10]
+      - [0xF3, 0x10]
+      - [0xE0, 0x07]
+      - [0xE1, 0x00]
+      - [0xE2, 0x00]
+      - [0xE3, 0x00]
+      - [0xE4, 0xE0]
+      - [0xE5, 0x06]
+      - [0xE6, 0x21]
+      - [0xE7, 0x01]
+      - [0xE8, 0x05]
+      - [0xE9, 0x02]
+      - [0xEA, 0xDA]
+      - [0xEB, 0x00]
+      - [0xEC, 0x00]
+      - [0xED, 0x0F]
+      - [0xEE, 0x00]
+      - [0xEF, 0x00]
+      - [0xF8, 0x00]
+      - [0xF9, 0x00]
+      - [0xFA, 0x00]
+      - [0xFB, 0x00]
+      - [0xFC, 0x00]
+      - [0xFD, 0x00]
+      - [0xFE, 0x00]
+      - [0xFF, 0x00]
+      - [0x60, 0x40]
+      - [0x61, 0x04]
+      - [0x62, 0x00]
+      - [0x63, 0x42]
+      - [0x64, 0xD9]
+      - [0x65, 0x00]
+      - [0x66, 0x00]
+      - [0x67, 0x00]
+      - [0x68, 0x00]
+      - [0x69, 0x00]
+      - [0x6A, 0x00]
+      - [0x6B, 0x00]
+      - [0x70, 0x40]
+      - [0x71, 0x03]
+      - [0x72, 0x00]
+      - [0x73, 0x42]
+      - [0x74, 0xD8]
+      - [0x75, 0x00]
+      - [0x76, 0x00]
+      - [0x77, 0x00]
+      - [0x78, 0x00]
+      - [0x79, 0x00]
+      - [0x7A, 0x00]
+      - [0x7B, 0x00]
+      - [0x80, 0x48]
+      - [0x81, 0x00]
+      - [0x82, 0x06]
+      - [0x83, 0x02]
+      - [0x84, 0xD6]
+      - [0x85, 0x04]
+      - [0x86, 0x00]
+      - [0x87, 0x00]
+      - [0x88, 0x48]
+      - [0x89, 0x00]
+      - [0x8A, 0x08]
+      - [0x8B, 0x02]
+      - [0x8C, 0xD8]
+      - [0x8D, 0x04]
+      - [0x8E, 0x00]
+      - [0x8F, 0x00]
+      - [0x90, 0x48]
+      - [0x91, 0x00]
+      - [0x92, 0x0A]
+      - [0x93, 0x02]
+      - [0x94, 0xDA]
+      - [0x95, 0x04]
+      - [0x96, 0x00]
+      - [0x97, 0x00]
+      - [0x98, 0x48]
+      - [0x99, 0x00]
+      - [0x9A, 0x0C]
+      - [0x9B, 0x02]
+      - [0x9C, 0xDC]
+      - [0x9D, 0x04]
+      - [0x9E, 0x00]
+      - [0x9F, 0x00]
+      - [0xA0, 0x48]
+      - [0xA1, 0x00]
+      - [0xA2, 0x05]
+      - [0xA3, 0x02]
+      - [0xA4, 0xD5]
+      - [0xA5, 0x04]
+      - [0xA6, 0x00]
+      - [0xA7, 0x00]
+      - [0xA8, 0x48]
+      - [0xA9, 0x00]
+      - [0xAA, 0x07]
+      - [0xAB, 0x02]
+      - [0xAC, 0xD7]
+      - [0xAD, 0x04]
+      - [0xAE, 0x00]
+      - [0xAF, 0x00]
+      - [0xB0, 0x48]
+      - [0xB1, 0x00]
+      - [0xB2, 0x09]
+      - [0xB3, 0x02]
+      - [0xB4, 0xD9]
+      - [0xB5, 0x04]
+      - [0xB6, 0x00]
+      - [0xB7, 0x00]
+      - [0xB8, 0x48]
+      - [0xB9, 0x00]
+      - [0xBA, 0x0B]
+      - [0xBB, 0x02]
+      - [0xBC, 0xDB]
+      - [0xBD, 0x04]
+      - [0xBE, 0x00]
+      - [0xBF, 0x00]
+      - [0xC0, 0x10]
+      - [0xC1, 0x47]
+      - [0xC2, 0x56]
+      - [0xC3, 0x65]
+      - [0xC4, 0x74]
+      - [0xC5, 0x88]
+      - [0xC6, 0x99]
+      - [0xC7, 0x01]
+      - [0xC8, 0xBB]
+      - [0xC9, 0xAA]
+      - [0xD0, 0x10]
+      - [0xD1, 0x47]
+      - [0xD2, 0x56]
+      - [0xD3, 0x65]
+      - [0xD4, 0x74]
+      - [0xD5, 0x88]
+      - [0xD6, 0x99]
+      - [0xD7, 0x01]
+      - [0xD8, 0xBB]
+      - [0xD9, 0xAA]
+      - [0xF3, 0x01]
+      - [0xF0, 0x00]
+    lambda: |-
+      lounge::draw(it);
