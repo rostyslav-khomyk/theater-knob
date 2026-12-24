@@ -18,6 +18,7 @@ esphome:
       then:
         - lambda: |-
             lounge::boot();
+            lounge::sleepPeripherals(id(bus_i2c), true);
             id(last_boot).publish_state(lounge::lastBoot);
             lounge::dial.restore(id(dial_preferences), id(dial_tuning));
 preferences:
@@ -41,6 +42,7 @@ esp32:
 power_management:
   - platform: esp32_power_management
     enable_light_sleep: true
+    max_frequency: 160MHz
 deep_sleep:
   id: standby
   esp32_ext1_wakeup:
@@ -56,6 +58,7 @@ logger:
   hardware_uart: USB_SERIAL_JTAG
 wifi:
   power_save_mode: LIGHT
+  output_power: 15dB
   fast_connect:
     storage: rtc
   lease_cache:
@@ -83,14 +86,14 @@ spi:
   clk_pin: 13
   data_pins: [15,16,17,18]
 i2c:
+  id: bus_i2c
   sda: 11
   scl: 12
-switch:
-  - platform: gpio
+output:
+  - platform: ledc
     pin: 47
-    internal: true
     id: backlight
-    restore_mode: ALWAYS_ON
+    frequency: 1000Hz
 time:
   - platform: homeassistant
     id: wall_clock
@@ -120,32 +123,38 @@ sensor:
     entity_category: diagnostic
     attenuation: 12db
     samples: 16
-    update_interval: 3s
+    update_interval: 15s
     filters:
       - multiply: 2.0
       - median:
-          window_size: 5
+          window_size: 3
           send_every: 1
           send_first_at: 1
     on_value:
       - lambda: |-
-          lounge::dial.sample(x);
+          lounge::dial.sample(x, millis() < 6000);
           const bool valid = lounge::dial.battery >= 0;
           if (valid || !id(cell).has_state() || std::isfinite(id(cell).state))
             id(cell).publish_state(valid ? x : NAN);
 
 interval:
-  - interval: 50ms
+  - interval: 100ms
     then:
       - lambda: |-
           id(dial_preferences) = lounge::dial.preferences();
           id(dial_tuning) = lounge::dial.tuning();
+          if (lounge::dozing && !lounge::wakeEvent.load() && !lounge::contact()) {
+            static uint32_t lastDoze = 0;
+            const uint32_t now = millis();
+            if (now - lastDoze < 1000) return;
+            lastDoze = now;
+          }
           auto t = id(wall_clock).now();
           lounge::dial.connection(api::global_api_server->is_connected(true));
           if (!id(sonos_ready).has_state() && lounge::dial.freshVolume())
             id(sonos_ready).publish_state(millis());
           lounge::dial.tick(millis(), t.is_valid() ? t.hour : -1, t.minute);
-          lounge::power(id(glass), id(backlight), id(standby), id(power_stage));
+          lounge::power(id(glass), id(backlight), id(standby), id(power_stage), id(bus_i2c));
 
 # Independent momentary contacts, not a quadrature encoder.
 binary_sensor:
@@ -507,7 +516,7 @@ display:
     color_order: rgb
     invert_colors: true
     data_rate: 40MHz
-    update_interval: 45ms
+    update_interval: never
     auto_clear_enabled: false
     init_sequence:
       - [0xF0, 0x28]

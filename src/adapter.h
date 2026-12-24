@@ -1,6 +1,7 @@
 #pragma once
 #include "face.h"
 #include "esphome/components/api/custom_api_device.h"
+#include "esphome/components/i2c/i2c_bus.h"
 #include "esp_heap_caps.h"
 #include "esp_sleep.h"
 #include "esp_pm.h"
@@ -14,7 +15,9 @@ constexpr gpio_num_t inputs[]={GPIO_NUM_7, GPIO_NUM_8, GPIO_NUM_9};
 inline esp_pm_lock_handle_t activeLock=nullptr;
 inline std::atomic<bool> wakeEvent{false};
 inline bool asleep=false,dozing=false,resuming=false;
-inline uint32_t resumeAt=0;
+inline uint32_t resumeAt=0,lastDraw=0;
+inline float activeLevel=-1.0f;
+inline float backlightLevel(int bars){return bars>=0 && bars<=2 ? 0.15f : 0.35f;}
 
 // Capture the wake latch before automatic light sleep can replace its cause.
 static RTC_DATA_ATTR uint64_t sleepAtUs=0;
@@ -41,14 +44,54 @@ inline void recordBoot(){
 }
 inline void releasePads(){
   gpio_deep_sleep_hold_dis();
-  gpio_hold_dis(GPIO_NUM_47);
-  gpio_hold_dis(GPIO_NUM_10);
-  // Park the S3 side of the PCM5100A switch without touching boot strap GPIO0.
-  for(auto pin:{GPIO_NUM_39,GPIO_NUM_40,GPIO_NUM_41}){
+  for(auto pin:{GPIO_NUM_47,GPIO_NUM_10,GPIO_NUM_14,GPIO_NUM_21}){
+    gpio_hold_dis(pin);
+  }
+  // Park the S3 side of the PCM5100A switch and PDM mic clock low
+  // (keeps MSM261D4030H1CPM in <= 1 uA sleep) without touching boot strap GPIO0.
+  for(auto pin:{GPIO_NUM_39,GPIO_NUM_40,GPIO_NUM_41,GPIO_NUM_45}){
     gpio_hold_dis(pin);
     gpio_set_level(pin,0);
     gpio_set_direction(pin,GPIO_MODE_OUTPUT);
     gpio_hold_en(pin);
+  }
+}
+inline bool i2cReadReg(esphome::i2c::I2CBus *bus,uint8_t addr,uint8_t reg,uint8_t &val){
+  return bus && bus->write_readv(addr,&reg,1,&val,1)==esphome::i2c::ERROR_OK;
+}
+inline bool i2cWriteReg(esphome::i2c::I2CBus *bus,uint8_t addr,uint8_t reg,uint8_t val){
+  uint8_t buf[2]={reg,val};
+  return bus && bus->write(addr,buf,2)==esphome::i2c::ERROR_OK;
+}
+inline void sleepPeripherals(esphome::i2c::I2CBus *bus,bool touch){
+  if(!bus)return;
+  uint8_t mode=0;
+  if(i2cReadReg(bus,0x5A,0x01,mode)){
+    ESP_LOGI("power","DRV2605L mode reg 0x01 = 0x%02X",mode);
+    if(!(mode & 0x40)){
+      if(i2cWriteReg(bus,0x5A,0x01,0x40))
+        ESP_LOGI("power","DRV2605L set to standby (0x40)");
+    }
+  }else{
+    ESP_LOGW("power","DRV2605L (0x5A) read failed");
+  }
+  if(!touch)return;
+  uint8_t disAuto=0,autoTime=0;
+  if(i2cReadReg(bus,0x15,0xFE,disAuto)){
+    ESP_LOGI("power","CST816 DisAutoSleep 0xFE = 0x%02X",disAuto);
+    if(disAuto!=0x00 && i2cWriteReg(bus,0x15,0xFE,0x00))
+      ESP_LOGI("power","CST816 enabled auto-sleep");
+  }else{
+    ESP_LOGW("power","CST816 (0x15) 0xFE read failed");
+  }
+  if(i2cReadReg(bus,0x15,0xF9,autoTime)){
+    ESP_LOGI("power","CST816 AutoSleepTime 0xF9 = %u s",autoTime);
+    if(autoTime==0 || autoTime>5){
+      if(i2cWriteReg(bus,0x15,0xF9,2))
+        ESP_LOGI("power","CST816 AutoSleepTime set to 2 s");
+    }
+  }else{
+    ESP_LOGW("power","CST816 (0x15) 0xF9 read failed");
   }
 }
 inline void dispatch(const char *action,const Params &args);
@@ -110,7 +153,7 @@ inline bool stopAutoSleep(){
 }
 
 template<class Panel,class Light,class Sleep,class Status>
-void power(Panel *lcd,Light *backlight,Sleep *standby,Status *status){
+void power(Panel *lcd,Light *backlight,Sleep *standby,Status *status,esphome::i2c::I2CBus *bus=nullptr){
   if(dozing && (wakeEvent.exchange(false) || contact()))dial.input(dial.now);
   if(dial.updating && dial.stage!=LIT)dial.input(dial.now);
   auto command=[lcd](uint8_t code){
@@ -121,6 +164,7 @@ void power(Panel *lcd,Light *backlight,Sleep *standby,Status *status){
   bool dark=dial.stage!=LIT;
   if(dark && !asleep){
     backlight->turn_off();
+    activeLevel=0.0f;
     command(0x28); // ST77916 DISP OFF, SLEEP IN
     command(0x10);
     asleep=true;
@@ -135,8 +179,20 @@ void power(Panel *lcd,Light *backlight,Sleep *standby,Status *status){
   if(resuming && dial.now-resumeAt>=125){
     command(0x29);
     resuming=false;dial.dirty=true;
-    backlight->turn_on();
-    ESP_LOGI("power","Display awake");
+    float lvl=backlightLevel(dial.battery);
+    backlight->set_level(lvl);
+    activeLevel=lvl;
+    ESP_LOGI("power","Display awake (backlight %.0f%%)",lvl*100.0f);
+  }else if(!dark && !asleep && !resuming){
+    float lvl=backlightLevel(dial.battery);
+    if(lvl!=activeLevel){
+      backlight->set_level(lvl);
+      activeLevel=lvl;
+    }
+    if(dial.dirty && dial.now-lastDraw>=45){
+      lastDraw=dial.now;
+      lcd->update();
+    }
   }
 
   static int reported=-1;
@@ -156,9 +212,21 @@ void power(Panel *lcd,Light *backlight,Sleep *standby,Status *status){
       dial.input(dial.now);
       return;
     }
-    // Keep the touch controller out of reset and the backlight gate low.
-    gpio_hold_en(GPIO_NUM_10);
+    sleepPeripherals(bus,false);
+    // Keep touch out of reset, LCD CS/RST idle high, backlight & mic clock low.
+    backlight->turn_off();
+    gpio_set_direction(GPIO_NUM_47,GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_47,0);
     gpio_hold_en(GPIO_NUM_47);
+    gpio_hold_en(GPIO_NUM_10);
+    for(auto pin:{GPIO_NUM_14,GPIO_NUM_21}){
+      gpio_set_direction(pin,GPIO_MODE_OUTPUT);
+      gpio_set_level(pin,1);
+      gpio_hold_en(pin);
+    }
+    gpio_set_direction(GPIO_NUM_45,GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_45,0);
+    gpio_hold_en(GPIO_NUM_45);
     gpio_deep_sleep_hold_en();
     savedView=dial.snapshot();
     sleepAtUs=esp_rtc_get_time_us();

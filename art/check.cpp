@@ -8,6 +8,7 @@ std::vector<std::pair<string,Params>> events;
 void record(const char* action,const Params& args){events.emplace_back(action,args);}
 int main(){
   Dial d;
+  d.sample(3.50, true);assert(!d.warningVisible && d.battery==2);
   d.sample(4.73);assert(d.battery==Dial::SUPPLY_5V && !d.low());
   d.sample(3.50);assert(d.low() && d.warningVisible);
   d.sample(4.74);assert(!d.warningVisible && !d.low());

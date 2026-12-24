@@ -145,9 +145,14 @@ struct Dial {
       go(setting>=SHOW_CLOCK?TIMERS:SETTINGS);
     }
   }
-  void sample(float v){
+  void sample(float v,bool maskLow=false){
     int bars=!std::isfinite(v)||v<2.6f||v>5.6f ? -1 : v>4.35f ? SUPPLY_5V :
       v<3.48f ? 0 : v<3.69f ? 1 : v<3.81f ? 2 : v<4.02f ? 3 : 4;
+    if(maskLow && bars>=0 && bars<=1){
+      // Avoid false low-battery warnings from early Wi-Fi TX boot sag.
+      if(battery<0){battery=2;dirty=true;}
+      return;
+    }
     if(bars>=0 && bars<=1 && !low()){warningAt=now;warningVisible=true;}
     if(bars<0 || bars>1)warningVisible=false;
     if(battery==SUPPLY_5V && bars>=0 && stage!=LIT)input(now);
